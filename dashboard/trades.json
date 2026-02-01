@@ -1,0 +1,9 @@
+{
+    "status": "online",
+    "balance": 9990,
+    "startBalance": 10000,
+    "trades": [],
+    "wins": 0,
+    "losses": 0,
+    "profit": 0
+}
