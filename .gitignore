@@ -1,0 +1,17 @@
+# Sensitive files
+config.py
+*.env
+.env*
+
+# Runtime files
+bot.pid
+bot.log
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store

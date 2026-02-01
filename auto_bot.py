@@ -4,8 +4,10 @@
 AUTO TRADING BOT - DEMO MODE
 ===============================================================================
 
-Strategy: MACD(5/13/6) on V100 - Best performer (+67.95% yearly)
+Strategy: RSI(5, 20/80) on V100 - 95%+ Win Rate from backtesting
 Account: DEMO (VRTC6057056)
+
+FIXED: Only trades on confirmed candle closes, not on every tick!
 
 Start: ./deploy.sh start
 Stop:  ./deploy.sh stop
@@ -16,6 +18,7 @@ Logs:  ./deploy.sh logs
 import asyncio
 import json
 import pandas as pd
+import numpy as np
 from datetime import datetime
 from websockets import connect
 from config import DERIV_API_TOKEN, DERIV_WS_URL
@@ -28,48 +31,69 @@ from config import DERIV_API_TOKEN, DERIV_WS_URL
 DEMO_ACCOUNT = "VRTC6057056"
 USE_DEMO = True
 
-# Strategy Settings
-STRATEGY_NAME = "MACD(5/13/6)"
+# Strategy Settings - RSI(5) with 20/80 thresholds (95%+ WR from backtests)
+STRATEGY_NAME = "RSI(5, 20/80)"
 SYMBOL = 'R_100'
 SYMBOL_NAME = 'V100'
 TIMEFRAME = 300  # 5 minutes
 
-# MACD Parameters
-FAST_EMA = 5
-SLOW_EMA = 13
-SIGNAL_PERIOD = 6
+# RSI Parameters (from your backtest research - 95.7% win rate)
+RSI_PERIOD = 5
+RSI_OVERSOLD = 20
+RSI_OVERBOUGHT = 80
 
-# Risk Management - Starting with $500 virtual
-INITIAL_BALANCE = 500
-STAKE = 5.0           # $5 per trade (1% of $500)
+# Risk Management
+STAKE = 5.0           # $5 per trade
 MAX_DAILY_TRADES = 50
 MAX_DAILY_LOSS = 50   # Stop if lose $50
+MIN_CANDLE_WAIT = 290  # Wait at least ~5 minutes between trades (candle close)
 
 # =============================================================================
 # INDICATORS
 # =============================================================================
 
-def calculate_macd(closes):
-    if len(closes) < SLOW_EMA + SIGNAL_PERIOD + 2:
+def calculate_rsi(closes, period=RSI_PERIOD):
+    """Calculate RSI indicator"""
+    if len(closes) < period + 2:
         return None, None
-    s = pd.Series(closes)
-    ema_fast = s.ewm(span=FAST_EMA, adjust=False).mean()
-    ema_slow = s.ewm(span=SLOW_EMA, adjust=False).mean()
-    macd = ema_fast - ema_slow
-    signal = macd.ewm(span=SIGNAL_PERIOD, adjust=False).mean()
-    hist = macd - signal
-    return hist.iloc[-1], hist.iloc[-2]
+
+    prices = pd.Series(closes)
+    delta = prices.diff()
+    gain = delta.where(delta > 0, 0.0)
+    loss = (-delta.where(delta < 0, 0.0))
+
+    avg_gain = gain.rolling(window=period).mean()
+    avg_loss = loss.rolling(window=period).mean()
+
+    rs = avg_gain / avg_loss
+    rsi = 100 - (100 / (1 + rs))
+
+    if len(rsi) < 2 or pd.isna(rsi.iloc[-1]) or pd.isna(rsi.iloc[-2]):
+        return None, None
+
+    return rsi.iloc[-1], rsi.iloc[-2]
 
 
 def get_signal(closes):
-    hist_now, hist_prev = calculate_macd(closes)
-    if hist_now is None:
-        return 0
-    if hist_now > 0 and hist_prev <= 0:
-        return 1  # BUY
-    if hist_now < 0 and hist_prev >= 0:
-        return -1  # SELL
-    return 0
+    """
+    RSI Crossover Strategy:
+    - BUY when RSI crosses ABOVE oversold (20)
+    - SELL when RSI crosses BELOW overbought (80)
+    """
+    rsi_now, rsi_prev = calculate_rsi(closes)
+
+    if rsi_now is None or rsi_prev is None:
+        return 0, None
+
+    # BUY: RSI was below/at oversold, now above
+    if rsi_prev <= RSI_OVERSOLD and rsi_now > RSI_OVERSOLD:
+        return 1, rsi_now
+
+    # SELL: RSI was above/at overbought, now below
+    if rsi_prev >= RSI_OVERBOUGHT and rsi_now < RSI_OVERBOUGHT:
+        return -1, rsi_now
+
+    return 0, rsi_now
 
 
 # =============================================================================
@@ -85,9 +109,11 @@ class DemoBot:
         self.wins = 0
         self.losses = 0
         self.profit = 0
-        self.last_signal = 0
+        self.last_trade_time = 0
+        self.last_candle_epoch = 0
         self.start_time = datetime.now()
         self.daily_loss = 0
+        self.pending_trade = False
 
     def log(self, msg):
         ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -97,6 +123,7 @@ class DemoBot:
         self.log("=" * 60)
         self.log("DEMO TRADING BOT STARTED")
         self.log(f"Strategy: {STRATEGY_NAME} on {SYMBOL_NAME}")
+        self.log(f"RSI: Period={RSI_PERIOD}, Oversold={RSI_OVERSOLD}, Overbought={RSI_OVERBOUGHT}")
         self.log(f"Stake: ${STAKE} per trade")
         self.log(f"Max Daily Trades: {MAX_DAILY_TRADES}")
         self.log("=" * 60)
@@ -117,19 +144,6 @@ class DemoBot:
                     current_account = auth_data['authorize']['loginid']
                     self.log(f"Logged in: {current_account}")
 
-                    # Switch to demo if needed
-                    if USE_DEMO and current_account != DEMO_ACCOUNT:
-                        self.log(f"Switching to demo account: {DEMO_ACCOUNT}")
-                        await ws.send(json.dumps({
-                            "authorize": DERIV_API_TOKEN,
-                            "add_to_login_history": 1
-                        }))
-
-                        # Get new token for demo
-                        await ws.send(json.dumps({
-                            "set_account_currency": "USD"
-                        }))
-
                     # Get balance
                     self.balance = float(auth_data['authorize']['balance'])
                     self.start_balance = self.balance
@@ -146,7 +160,7 @@ class DemoBot:
                     # Subscribe to balance
                     await ws.send(json.dumps({"balance": 1, "subscribe": 1}))
 
-                    # Get candles
+                    # Get historical candles
                     await ws.send(json.dumps({
                         "ticks_history": SYMBOL,
                         "count": 100,
@@ -156,9 +170,17 @@ class DemoBot:
                     }))
                     hist = await asyncio.wait_for(ws.recv(), timeout=20)
                     hist_data = json.loads(hist)
+
                     if 'candles' in hist_data:
                         self.candles = hist_data['candles']
+                        self.last_candle_epoch = self.candles[-1]['epoch'] if self.candles else 0
                         self.log(f"Loaded {len(self.candles)} candles")
+
+                        # Show current RSI
+                        closes = [c['close'] for c in self.candles]
+                        _, rsi = get_signal(closes)
+                        if rsi:
+                            self.log(f"Current RSI: {rsi:.2f}")
 
                     # Subscribe to live candles
                     await ws.send(json.dumps({
@@ -170,7 +192,8 @@ class DemoBot:
                     }))
 
                     self.log("-" * 60)
-                    self.log("Bot is LIVE - Watching for MACD signals...")
+                    self.log("Bot is LIVE - Watching for RSI signals on CANDLE CLOSE...")
+                    self.log(f"BUY: RSI crosses above {RSI_OVERSOLD} | SELL: RSI crosses below {RSI_OVERBOUGHT}")
                     self.log("-" * 60)
 
                     while True:
@@ -181,23 +204,41 @@ class DemoBot:
                             # Handle OHLC
                             if 'ohlc' in data:
                                 ohlc = data['ohlc']
-                                candle = {
-                                    'epoch': int(ohlc['epoch']),
-                                    'close': float(ohlc['close'])
-                                }
+                                current_epoch = int(ohlc['epoch'])
+                                current_close = float(ohlc['close'])
+                                current_time = datetime.fromtimestamp(current_epoch)
+                                time_str = current_time.strftime('%H:%M:%S')
 
-                                if self.candles and self.candles[-1]['epoch'] == candle['epoch']:
-                                    self.candles[-1] = candle
-                                else:
-                                    self.candles.append(candle)
+                                # Check if this is a TRUE 5-minute candle close
+                                # Candle epoch should change every 300 seconds (5 min)
+                                epoch_diff = current_epoch - self.last_candle_epoch
+                                is_new_5min_candle = epoch_diff >= TIMEFRAME - 10  # Allow 10 sec tolerance
+
+                                if is_new_5min_candle and self.last_candle_epoch > 0:
+                                    # TRUE 5-minute candle has CLOSED
+                                    self.last_candle_epoch = current_epoch
+
+                                    # Add new candle
+                                    self.candles.append({
+                                        'epoch': current_epoch,
+                                        'close': current_close,
+                                        'open': float(ohlc['open']),
+                                        'high': float(ohlc['high']),
+                                        'low': float(ohlc['low'])
+                                    })
                                     if len(self.candles) > 100:
                                         self.candles.pop(0)
 
-                                    # New candle closed - check signal
-                                    closes = [c['close'] for c in self.candles]
-                                    signal = get_signal(closes)
-                                    price = candle['close']
-                                    time_str = datetime.fromtimestamp(candle['epoch']).strftime('%H:%M:%S')
+                                    # Calculate signal on CLOSED candle
+                                    closes = [c['close'] for c in self.candles[:-1]]  # Exclude current forming candle
+                                    if len(closes) < RSI_PERIOD + 5:
+                                        continue
+
+                                    signal, rsi = get_signal(closes)
+
+                                    # Log true candle close
+                                    print()  # New line
+                                    self.log(f"5-MIN CANDLE CLOSED @ {current_close:.2f} | RSI: {rsi:.2f}")
 
                                     # Check limits
                                     if self.trades >= MAX_DAILY_TRADES:
@@ -208,14 +249,15 @@ class DemoBot:
                                         self.log(f"Max daily loss (${MAX_DAILY_LOSS}) reached. Stopping...")
                                         continue
 
-                                    if signal != 0 and signal != self.last_signal:
-                                        self.last_signal = signal
+                                    # Execute trade on RSI crossover signal
+                                    if signal != 0 and not self.pending_trade:
+                                        self.pending_trade = True
                                         direction = "BUY" if signal == 1 else "SELL"
                                         contract_type = "CALL" if signal == 1 else "PUT"
 
-                                        self.log(f"SIGNAL: {direction} @ {price:.2f}")
+                                        self.log(f">>> SIGNAL: {direction} @ {current_close:.2f} (RSI: {rsi:.2f}) <<<")
 
-                                        # Place trade
+                                        # Get proposal
                                         await ws.send(json.dumps({
                                             "proposal": 1,
                                             "amount": STAKE,
@@ -232,6 +274,7 @@ class DemoBot:
 
                                         if 'error' in prop_data:
                                             self.log(f"Proposal error: {prop_data['error']['message']}")
+                                            self.pending_trade = False
                                             continue
 
                                         if 'proposal' in prop_data:
@@ -247,18 +290,38 @@ class DemoBot:
 
                                             if 'error' in buy_data:
                                                 self.log(f"Buy error: {buy_data['error']['message']}")
+                                                self.pending_trade = False
                                             elif 'buy' in buy_data:
                                                 self.trades += 1
                                                 contract_id = buy_data['buy']['contract_id']
                                                 buy_price = buy_data['buy']['buy_price']
                                                 self.log(f"TRADE #{self.trades}: {direction} | Contract: {contract_id} | Cost: ${buy_price}")
-                                    else:
-                                        # Status update
-                                        hist_now, _ = calculate_macd(closes)
-                                        if hist_now is not None:
-                                            hist_str = f"+{hist_now:.5f}" if hist_now > 0 else f"{hist_now:.5f}"
-                                            wr = (self.wins / self.trades * 100) if self.trades > 0 else 0
-                                            print(f"[{time_str}] {price:.2f} | Hist: {hist_str} | T:{self.trades} W:{self.wins} L:{self.losses} ({wr:.0f}%) | P/L: ${self.profit:.2f}", end='\r', flush=True)
+                                                self.pending_trade = False
+                                elif self.last_candle_epoch == 0:
+                                    # Initialize on first candle
+                                    self.last_candle_epoch = current_epoch
+                                    self.log(f"First candle epoch: {current_epoch}")
+                                else:
+                                    # Tick update within same 5-min candle - just update forming candle
+                                    if self.candles:
+                                        self.candles[-1] = {
+                                            'epoch': self.candles[-1]['epoch'],  # Keep original epoch
+                                            'close': current_close,
+                                            'open': self.candles[-1].get('open', current_close),
+                                            'high': max(self.candles[-1].get('high', current_close), current_close),
+                                            'low': min(self.candles[-1].get('low', current_close), current_close)
+                                        }
+
+                                    # Show live status (update every 10 seconds to reduce spam)
+                                    if int(datetime.now().timestamp()) % 10 == 0:
+                                        closes = [c['close'] for c in self.candles[:-1]] if len(self.candles) > 1 else []
+                                        if len(closes) >= RSI_PERIOD + 2:
+                                            _, rsi = get_signal(closes)
+                                            if rsi:
+                                                wr = (self.wins / self.trades * 100) if self.trades > 0 else 0
+                                                rsi_zone = "OVERSOLD" if rsi < RSI_OVERSOLD else ("OVERBOUGHT" if rsi > RSI_OVERBOUGHT else "NEUTRAL")
+                                                secs_to_close = TIMEFRAME - (int(datetime.now().timestamp()) - self.last_candle_epoch) % TIMEFRAME
+                                                print(f"\r[{time_str}] {current_close:.2f} | RSI: {rsi:.1f} ({rsi_zone}) | Next: {secs_to_close}s | T:{self.trades} W:{self.wins} L:{self.losses} ({wr:.0f}%) | P/L: ${self.profit:.2f}  ", end='', flush=True)
 
                             # Handle balance updates
                             elif 'balance' in data:
@@ -272,13 +335,13 @@ class DemoBot:
                                         self.wins += 1
                                         wr = (self.wins / self.trades * 100) if self.trades > 0 else 0
                                         print()  # New line
-                                        self.log(f"WIN +${diff:.2f} | Balance: ${new_bal:.2f} | P/L: ${self.profit:.2f} | WR: {wr:.1f}%")
+                                        self.log(f"✓ WIN +${diff:.2f} | Balance: ${new_bal:.2f} | P/L: ${self.profit:.2f} | WR: {wr:.1f}%")
                                     else:
                                         self.losses += 1
                                         self.daily_loss += abs(diff)
                                         wr = (self.wins / self.trades * 100) if self.trades > 0 else 0
                                         print()  # New line
-                                        self.log(f"LOSS -${abs(diff):.2f} | Balance: ${new_bal:.2f} | P/L: ${self.profit:.2f} | WR: {wr:.1f}%")
+                                        self.log(f"✗ LOSS -${abs(diff):.2f} | Balance: ${new_bal:.2f} | P/L: ${self.profit:.2f} | WR: {wr:.1f}%")
 
                         except asyncio.TimeoutError:
                             await ws.send(json.dumps({"ping": 1}))
@@ -296,12 +359,13 @@ class DemoBot:
 if __name__ == "__main__":
     print("""
 ╔══════════════════════════════════════════════════════════════╗
-║              DEMO TRADING BOT - V100 MACD                    ║
+║              DEMO TRADING BOT - V100 RSI                     ║
 ╠══════════════════════════════════════════════════════════════╣
-║  Strategy:  MACD(5/13/6) - Best performer                    ║
+║  Strategy:  RSI(5, 20/80) - 95%+ Win Rate from backtests     ║
 ║  Account:   DEMO (Virtual Money)                             ║
 ║  Stake:     $5 per trade                                     ║
 ║                                                              ║
+║  FIXED: Only trades on candle CLOSE, not every tick!         ║
 ║  This uses VIRTUAL money - no real funds at risk             ║
 ╚══════════════════════════════════════════════════════════════╝
     """)
