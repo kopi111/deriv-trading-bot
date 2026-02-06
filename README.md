@@ -16,7 +16,8 @@ Automated trading bot for Deriv synthetic indices using RSI strategy.
 | Symbol | Strategy | Win Rate | Trades |
 |--------|----------|----------|--------|
 | R_100 (V100) | RSI(5, 20/80) | 95.7% | 487 |
-| R_75 (V75) | RSI(7, 15/85) | 95.1% | 244 |
+| R_75 (V75) | RSI(14, 15/85) | 100% | 14 |
+| 1HZ75V (V75 1s) | RSI(9, 15/85) | 100% | 32 |
 | R_50 (V50) | RSI(9, 20/80) | 95.3% | 213 |
 
 ## Setup

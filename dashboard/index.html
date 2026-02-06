@@ -77,11 +77,14 @@
         /* Symbol Cards */
         .symbols-row {
             display: grid;
-            grid-template-columns: repeat(3, 1fr);
+            grid-template-columns: repeat(4, 1fr);
             gap: 15px;
             margin-bottom: 20px;
         }
-        @media (max-width: 800px) {
+        @media (max-width: 1000px) {
+            .symbols-row { grid-template-columns: repeat(2, 1fr); }
+        }
+        @media (max-width: 600px) {
             .symbols-row { grid-template-columns: 1fr; }
         }
         .symbol-card {
@@ -334,7 +337,8 @@
 
         const defaultSymbols = {
             'V100': { rsi: 50, price: 0, rsi_oversold: 20, rsi_overbought: 80, rsi_period: 5 },
-            'V75': { rsi: 50, price: 0, rsi_oversold: 15, rsi_overbought: 85, rsi_period: 7 },
+            'V75': { rsi: 50, price: 0, rsi_oversold: 15, rsi_overbought: 85, rsi_period: 14 },
+            'V75 1s': { rsi: 50, price: 0, rsi_oversold: 15, rsi_overbought: 85, rsi_period: 9 },
             'V50': { rsi: 50, price: 0, rsi_oversold: 20, rsi_overbought: 80, rsi_period: 9 }
         };
 
